@@ -1,0 +1,6 @@
+{
+  "watch": ["index.js", "src"],
+  "ext": "js,json",
+  "ignore": ["uploads/*", "node_modules/*"],
+  "delay": 500
+}
