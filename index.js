@@ -32,6 +32,9 @@ async function main() {
   //     credentials: true,
   //   })
   // );
+  app.get("/",(req,res)=>{
+    res.send("server is running successfully")
+  })
 
   app.use(cors())
   app.use(express.json({ limit: '1mb' }));
