@@ -21,17 +21,19 @@ async function main() {
   await connectDb(process.env.MONGO_URI);
 
   const app = express();
-  app.use(
-    cors({
-      origin(origin, cb) {
-        if (!origin) return cb(null, true);
-        if (origin === CLIENT_ORIGIN) return cb(null, true);
-        if (ALLOW_LOCALHOST.test(origin)) return cb(null, true);
-        return cb(new Error('Not allowed by CORS'));
-      },
-      credentials: true,
-    })
-  );
+  // app.use(
+  //   cors({
+  //     origin(origin, cb) {
+  //       if (!origin) return cb(null, true);
+  //       if (origin === CLIENT_ORIGIN) return cb(null, true);
+  //       if (ALLOW_LOCALHOST.test(origin)) return cb(null, true);
+  //       return cb(new Error('Not allowed by CORS'));
+  //     },
+  //     credentials: true,
+  //   })
+  // );
+
+  app.use(cors())
   app.use(express.json({ limit: '1mb' }));
   app.use('/uploads', express.static(path.join(process.cwd(), 'uploads')));
 

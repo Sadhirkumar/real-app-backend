@@ -1,4 +1,6 @@
 const express = require('express');
+const multer = require('multer');
+const path = require('path');
 const Conversation = require('../models/Conversation');
 const User = require('../models/User');
 const { requireAuth } = require('../middleware/requireAuth');
@@ -7,6 +9,47 @@ const { getIo } = require('../sockets/io');
 const router = express.Router();
 router.use(requireAuth);
 
+const avatarStorage = multer.diskStorage({
+  destination: path.join(process.cwd(), 'uploads'),
+  filename: (req, file, cb) => cb(null, `${Date.now()}_group_${file.originalname.replace(/\s/g, '_')}`),
+});
+const avatarUpload = multer({ storage: avatarStorage, limits: { fileSize: 5 * 1024 * 1024 } });
+
+function mapConversation(c) {
+  const members = (c.members || []).map((m) => ({
+    id: m._id.toString(),
+    username: m.username,
+    avatar: m.avatar || null,
+  }));
+  const adminIds = (c.adminIds?.length ? c.adminIds : c.type === 'group' && c.members?.[0] ? [c.members[0]._id || c.members[0]] : [])
+    .map((id) => id.toString());
+  return {
+    id: c._id.toString(),
+    type: c.type,
+    name: c.name || null,
+    avatar: c.avatar || null,
+    members,
+    adminIds,
+    lastMessageAt: c.lastMessageAt || null,
+    updatedAt: c.updatedAt,
+    createdAt: c.createdAt,
+  };
+}
+
+async function emitConversationSnapshot(conversationId) {
+  const populated = await Conversation.findById(conversationId).populate('members', 'username avatar').lean();
+  if (!populated) return null;
+  const payload = mapConversation(populated);
+  const io = getIo();
+  if (io) {
+    (populated.members || []).forEach((m) => {
+      const id = (m._id || m).toString();
+      io.to(`user:${id}`).emit('conversation:update', payload);
+    });
+  }
+  return payload;
+}
+
 router.get('/', async (req, res) => {
   const userId = req.user.id;
   const convs = await Conversation.find({ members: userId })
@@ -14,20 +57,7 @@ router.get('/', async (req, res) => {
     .populate('members', 'username avatar')
     .lean();
 
-  const mapped = convs.map((c) => {
-    const members = (c.members || []).map((m) => ({ id: m._id.toString(), username: m.username, avatar: m.avatar || null }));
-    return {
-      id: c._id.toString(),
-      type: c.type,
-      name: c.name || null,
-      members,
-      lastMessageAt: c.lastMessageAt || null,
-      updatedAt: c.updatedAt,
-      createdAt: c.createdAt,
-    };
-  });
-
-  return res.json({ conversations: mapped });
+  return res.json({ conversations: convs.map(mapConversation) });
 });
 
 router.post('/dm', async (req, res) => {
@@ -46,39 +76,17 @@ router.post('/dm', async (req, res) => {
     .lean();
 
   if (existing) {
-    return res.json({
-      conversation: {
-        id: existing._id.toString(),
-        type: existing.type,
-        name: existing.name || null,
-        members: existing.members.map((m) => ({ id: m._id.toString(), username: m.username, avatar: m.avatar || null })),
-        lastMessageAt: existing.lastMessageAt || null,
-      },
-    });
+    return res.json({ conversation: mapConversation(existing) });
   }
 
   const created = await Conversation.create({ type: 'dm', members: ids });
   const populated = await Conversation.findById(created._id).populate('members', 'username avatar').lean();
   const io = getIo();
   if (io) {
-    const convPayload = {
-      id: populated._id.toString(),
-      type: populated.type,
-      name: populated.name || null,
-      members: populated.members.map((m) => ({ id: m._id.toString(), username: m.username, avatar: m.avatar || null })),
-      lastMessageAt: populated.lastMessageAt || null,
-    };
+    const convPayload = mapConversation(populated);
     ids.forEach((id) => io.to(`user:${id}`).emit('conversation:new', convPayload));
   }
-  return res.status(201).json({
-    conversation: {
-      id: populated._id.toString(),
-      type: populated.type,
-      name: populated.name || null,
-      members: populated.members.map((m) => ({ id: m._id.toString(), username: m.username, avatar: m.avatar || null })),
-      lastMessageAt: populated.lastMessageAt || null,
-    },
-  });
+  return res.status(201).json({ conversation: mapConversation(populated) });
 });
 
 router.post('/group', async (req, res) => {
@@ -92,29 +100,113 @@ router.post('/group', async (req, res) => {
   const unique = Array.from(new Set([userId, ...memberIds]));
   if (unique.length < 3) return res.status(400).json({ error: 'Group must have at least 3 members (including you)' });
 
-  const created = await Conversation.create({ type: 'group', name, members: unique });
+  const created = await Conversation.create({ type: 'group', name, members: unique, adminIds: [userId] });
   const populated = await Conversation.findById(created._id).populate('members', 'username avatar').lean();
   const io = getIo();
   if (io) {
-    const convPayload = {
-      id: populated._id.toString(),
-      type: populated.type,
-      name: populated.name || null,
-      members: populated.members.map((m) => ({ id: m._id.toString(), username: m.username, avatar: m.avatar || null })),
-      lastMessageAt: populated.lastMessageAt || null,
-    };
+    const convPayload = mapConversation(populated);
     unique.forEach((id) => io.to(`user:${id}`).emit('conversation:new', convPayload));
   }
-  return res.status(201).json({
-    conversation: {
-      id: populated._id.toString(),
-      type: populated.type,
-      name: populated.name || null,
-      members: populated.members.map((m) => ({ id: m._id.toString(), username: m.username, avatar: m.avatar || null })),
-      lastMessageAt: populated.lastMessageAt || null,
-    },
-  });
+  return res.status(201).json({ conversation: mapConversation(populated) });
+});
+
+router.post('/:id/members', async (req, res) => {
+  const userId = req.user.id;
+  const conv = await Conversation.findById(req.params.id);
+  if (!conv) return res.status(404).json({ error: 'Conversation not found' });
+  if (conv.type !== 'group') return res.status(400).json({ error: 'Only groups can have members added' });
+
+  const adminIds = conv.adminIds?.length ? conv.adminIds.map(String) : [conv.members[0]?.toString()].filter(Boolean);
+  if (!adminIds.includes(userId)) return res.status(403).json({ error: 'Only group admins can add members' });
+
+  const memberId = typeof req.body?.memberId === 'string' ? req.body.memberId : '';
+  if (!memberId) return res.status(400).json({ error: 'Missing memberId' });
+  const user = await User.findById(memberId).select('_id').lean();
+  if (!user) return res.status(404).json({ error: 'User not found' });
+  if (conv.members.map(String).includes(memberId)) return res.status(400).json({ error: 'User is already in the group' });
+
+  conv.members.push(memberId);
+  await conv.save();
+  const conversation = await emitConversationSnapshot(conv._id);
+  return res.json({ conversation });
+});
+
+router.delete('/:id/members/:memberId', async (req, res) => {
+  const userId = req.user.id;
+  const memberId = req.params.memberId;
+  const conv = await Conversation.findById(req.params.id);
+  if (!conv) return res.status(404).json({ error: 'Conversation not found' });
+  if (conv.type !== 'group') return res.status(400).json({ error: 'Only groups can have members removed' });
+
+  const adminIds = conv.adminIds?.length ? conv.adminIds.map(String) : [conv.members[0]?.toString()].filter(Boolean);
+  if (!adminIds.includes(userId)) return res.status(403).json({ error: 'Only group admins can remove members' });
+  if (memberId === userId) return res.status(400).json({ error: 'Admin cannot remove themselves' });
+  if (!conv.members.map(String).includes(memberId)) return res.status(404).json({ error: 'User is not in the group' });
+
+  conv.members = conv.members.filter((id) => id.toString() !== memberId);
+  conv.adminIds = (conv.adminIds || []).filter((id) => id.toString() !== memberId);
+  await conv.save();
+  const conversation = await emitConversationSnapshot(conv._id);
+
+  const io = getIo();
+  if (io) io.to(`user:${memberId}`).emit('conversation:removed', { id: conv._id.toString() });
+  return res.json({ conversation });
+});
+
+router.put('/:id/admins/:memberId', async (req, res) => {
+  const userId = req.user.id;
+  const memberId = req.params.memberId;
+  const conv = await Conversation.findById(req.params.id);
+  if (!conv) return res.status(404).json({ error: 'Conversation not found' });
+  if (conv.type !== 'group') return res.status(400).json({ error: 'Only groups can have admins' });
+
+  const adminIds = conv.adminIds?.length ? conv.adminIds.map(String) : [conv.members[0]?.toString()].filter(Boolean);
+  if (!adminIds.includes(userId)) return res.status(403).json({ error: 'Only group admins can make admins' });
+  if (!conv.members.map(String).includes(memberId)) return res.status(404).json({ error: 'User is not in the group' });
+  if (adminIds.includes(memberId)) return res.status(400).json({ error: 'User is already an admin' });
+
+  conv.adminIds = Array.from(new Set([...adminIds, memberId]));
+  await conv.save();
+  const conversation = await emitConversationSnapshot(conv._id);
+  return res.json({ conversation });
+});
+
+router.delete('/:id/admins/:memberId', async (req, res) => {
+  const userId = req.user.id;
+  const memberId = req.params.memberId;
+  const conv = await Conversation.findById(req.params.id);
+  if (!conv) return res.status(404).json({ error: 'Conversation not found' });
+  if (conv.type !== 'group') return res.status(400).json({ error: 'Only groups can have admins' });
+
+  const adminIds = conv.adminIds?.length ? conv.adminIds.map(String) : [conv.members[0]?.toString()].filter(Boolean);
+  if (!adminIds.includes(userId)) return res.status(403).json({ error: 'Only group admins can remove admins' });
+  if (!adminIds.includes(memberId)) return res.status(400).json({ error: 'User is not an admin' });
+  if (adminIds.length <= 1) return res.status(400).json({ error: 'Group must have at least one admin' });
+
+  conv.adminIds = adminIds.filter((id) => id !== memberId);
+  await conv.save();
+  const conversation = await emitConversationSnapshot(conv._id);
+  return res.json({ conversation });
+});
+
+router.put('/:id/avatar', avatarUpload.single('avatar'), async (req, res) => {
+  const userId = req.user.id;
+  const conv = await Conversation.findById(req.params.id);
+  if (!conv) return res.status(404).json({ error: 'Conversation not found' });
+  if (conv.type !== 'group') return res.status(400).json({ error: 'Only groups can have a profile photo' });
+  if (!conv.members.map(String).includes(userId)) return res.status(403).json({ error: 'Not a member' });
+  if (!req.file) return res.status(400).json({ error: 'No file uploaded' });
+
+  const avatarUrl = `/uploads/${req.file.filename}`;
+  await Conversation.updateOne({ _id: conv._id }, { $set: { avatar: avatarUrl } });
+
+  const io = getIo();
+  if (io) {
+    const payload = { id: conv._id.toString(), avatar: avatarUrl };
+    conv.members.map(String).forEach((id) => io.to(`user:${id}`).emit('conversation:update', payload));
+  }
+
+  return res.json({ avatar: avatarUrl });
 });
 
 module.exports = router;
-

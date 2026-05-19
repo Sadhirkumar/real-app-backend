@@ -21,6 +21,65 @@ async function emitPresence(io, userId, payload) {
   peers.forEach((peerId) => io.to(`user:${peerId}`).emit('presence:update', { userId, ...payload }));
 }
 
+function formatCallDuration(totalSeconds) {
+  const seconds = Math.max(0, Math.floor(Number(totalSeconds) || 0));
+  const mins = Math.floor(seconds / 60);
+  const secs = seconds % 60;
+  if (mins >= 60) {
+    const hours = Math.floor(mins / 60);
+    const rest = mins % 60;
+    return `${hours}:${String(rest).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+async function createCallLogMessage(io, { conversationId, actorId, actorUsername, peerId, callType, durationSeconds, status }) {
+  if (!conversationId || !peerId) return null;
+  const conv = await Conversation.findById(conversationId).lean();
+  if (!conv) return null;
+  const members = (conv.members || []).map(String);
+  if (!members.includes(actorId) || !members.includes(String(peerId))) return null;
+
+  const isAudio = callType === 'audio';
+  const label = isAudio ? 'Voice call' : 'Video call';
+  const text = status === 'rejected'
+    ? `${label} declined`
+    : `${label} ended - ${formatCallDuration(durationSeconds)}`;
+
+  const msg = await Message.create({
+    conversationId,
+    senderId: actorId,
+    kind: 'text',
+    text,
+    deliveredTo: [actorId],
+    seenBy: [actorId],
+  });
+  await Conversation.updateOne({ _id: conversationId }, { $set: { lastMessageAt: msg.createdAt } });
+
+  const payload = {
+    id: msg._id.toString(),
+    conversationId: msg.conversationId.toString(),
+    senderId: msg.senderId.toString(),
+    senderUsername: actorUsername,
+    kind: msg.kind,
+    text: msg.text,
+    file: msg.file || null,
+    replyTo: null,
+    forwardedFrom: null,
+    deletedAt: null,
+    editedAt: null,
+    reactions: [],
+    deliveredTo: (msg.deliveredTo || []).map(String),
+    seenBy: (msg.seenBy || []).map(String),
+    createdAt: msg.createdAt,
+  };
+
+  io.to([`conv:${conversationId}`, ...members.map((memberId) => `user:${memberId}`)]).emit('message:new', payload);
+  const update = { id: conversationId, lastMessageAt: msg.createdAt };
+  io.to([`conv:${conversationId}`, ...members.map((memberId) => `user:${memberId}`)]).emit('conversation:update', update);
+  return payload;
+}
+
 function setupSocket(httpServer, { clientOrigin }) {
   const io = new Server(httpServer, {
     cors: { origin: clientOrigin, credentials: true },
@@ -194,13 +253,11 @@ function setupSocket(httpServer, { clientOrigin }) {
           createdAt: msg.createdAt,
         };
 
-        io.to(`conv:${conversationId}`).emit('message:new', payload);
+        const memberIds = (conv.members || []).map(String);
+        io.to([`conv:${conversationId}`, ...memberIds.map((memberId) => `user:${memberId}`)]).emit('message:new', payload);
+
         const update = { id: conversationId, lastMessageAt: msg.createdAt };
-        io.to(`conv:${conversationId}`).emit('conversation:update', update);
-        // also update sidebars for users not currently joined to the conversation room
-        (conv.members || []).map(String).forEach((memberId) => {
-          io.to(`user:${memberId}`).emit('conversation:update', update);
-        });
+        io.to([`conv:${conversationId}`, ...memberIds.map((memberId) => `user:${memberId}`)]).emit('conversation:update', update);
         ack?.({ ok: true, message: payload });
       } catch {
         ack?.({ ok: false, error: 'Server error' });
@@ -408,13 +465,14 @@ function setupSocket(httpServer, { clientOrigin }) {
     });
 
     // ── WebRTC Signaling ──────────────────────────────────────────────────
-    socket.on('call:offer', ({ to, offer, callType }) => {
+    socket.on('call:offer', ({ to, offer, callType, conversationId }) => {
       // callType: 'video' | 'audio'
       io.to(`user:${to}`).emit('call:incoming', {
         from: socket.user.id,
         fromUsername: socket.user.username,
         offer,
         callType: callType || 'video',
+        conversationId,
       });
     });
 
@@ -426,12 +484,38 @@ function setupSocket(httpServer, { clientOrigin }) {
       io.to(`user:${to}`).emit('call:ice', { from: socket.user.id, candidate });
     });
 
-    socket.on('call:end', ({ to }) => {
+    socket.on('call:end', async ({ to, conversationId, callType, durationSeconds }) => {
       io.to(`user:${to}`).emit('call:ended', { from: socket.user.id });
+      try {
+        await createCallLogMessage(io, {
+          conversationId,
+          actorId: socket.user.id,
+          actorUsername: socket.user.username,
+          peerId: to,
+          callType,
+          durationSeconds,
+          status: 'ended',
+        });
+      } catch {
+        // ignore call log failures
+      }
     });
 
-    socket.on('call:reject', ({ to }) => {
+    socket.on('call:reject', async ({ to, conversationId, callType }) => {
       io.to(`user:${to}`).emit('call:rejected', { from: socket.user.id });
+      try {
+        await createCallLogMessage(io, {
+          conversationId,
+          actorId: socket.user.id,
+          actorUsername: socket.user.username,
+          peerId: to,
+          callType,
+          durationSeconds: 0,
+          status: 'rejected',
+        });
+      } catch {
+        // ignore call log failures
+      }
     });
 
     socket.on('disconnect', () => {
@@ -467,4 +551,3 @@ function setupSocket(httpServer, { clientOrigin }) {
 }
 
 module.exports = { setupSocket };
-

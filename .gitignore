@@ -1,0 +1,46 @@
+# dependencies
+node_modules/
+
+# production
+dist/
+build/
+out/
+
+# logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# environment variables
+.env
+.env.local
+.env.development.local
+.env.test.local
+.env.production.local
+
+# editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# cache
+.cache/
+.parcel-cache/
+.next/
+.nuxt/
+.svelte-kit/
+vite.svg
+
+# testing
+coverage/
+
+# TypeScript
+*.tsbuildinfo
