@@ -18,6 +18,7 @@ router.get('/', async (req, res) => {
 
     const statuses = await Status.find({ userId: { $in: Array.from(contactIds) } })
       .populate('userId', 'username')
+      .populate('viewers', 'username')
       .sort({ createdAt: -1 })
       .lean();
 
@@ -26,14 +27,19 @@ router.get('/', async (req, res) => {
     statuses.forEach(s => {
       const uid = s.userId._id.toString();
       if (!grouped[uid]) grouped[uid] = { userId: uid, username: s.userId.username, statuses: [] };
+      const viewers = (s.viewers || []).map((viewer) => ({
+        id: (viewer._id || viewer).toString(),
+        username: viewer.username || 'Unknown user',
+      }));
       grouped[uid].statuses.push({
         id: s._id.toString(),
         type: s.type,
         content: s.content,
         caption: s.caption,
         bgColor: s.bgColor,
-        viewed: s.viewers.map(String).includes(userId),
-        viewCount: s.viewers.length,
+        viewed: viewers.some((viewer) => viewer.id === userId),
+        viewers,
+        viewCount: viewers.length,
         createdAt: s.createdAt,
         expiresAt: s.expiresAt,
       });
