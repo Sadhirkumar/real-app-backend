@@ -33,6 +33,24 @@ function formatCallDuration(totalSeconds) {
   return `${mins}:${String(secs).padStart(2, '0')}`;
 }
 
+function resetForwardedPollVotes(text) {
+  const pMatch = text?.match(/^\[POLL\]([\s\S]*?)\[\/POLL\]$/);
+  if (!pMatch) return text;
+
+  try {
+    const pollData = JSON.parse(pMatch[1]);
+    if (!Array.isArray(pollData.options)) return text;
+    const resetPollData = {
+      ...pollData,
+      _forwardReset: true,
+      options: pollData.options.map((opt) => ({ ...opt, votes: [] })),
+    };
+    return `[POLL]${JSON.stringify(resetPollData)}[/POLL]`;
+  } catch {
+    return text;
+  }
+}
+
 async function createCallLogMessage(io, { conversationId, actorId, actorUsername, peerId, callType, durationSeconds, status }) {
   if (!conversationId || !peerId) return null;
   const conv = await Conversation.findById(conversationId).lean();
@@ -195,8 +213,9 @@ function setupSocket(httpServer, { clientOrigin }) {
         const file = data?.file && typeof data.file === 'object' ? data.file : null;
         const replyTo = typeof data?.replyTo === 'string' ? data.replyTo : null;
         const forwardedFrom = data?.forwardedFrom && typeof data.forwardedFrom === 'object' ? data.forwardedFrom : null;
+        const text = forwardedFrom ? resetForwardedPollVotes(trimmed) : trimmed;
         if (!conversationId) return ack?.({ ok: false, error: 'Missing conversationId' });
-        if (kind === 'text' && trimmed.length === 0) return ack?.({ ok: false, error: 'Missing text' });
+        if (kind === 'text' && text.length === 0) return ack?.({ ok: false, error: 'Missing text' });
         if (kind === 'file' && (!file?.url || !file?.name)) return ack?.({ ok: false, error: 'Missing file' });
 
         const conv = await Conversation.findById(conversationId).lean();
@@ -207,7 +226,7 @@ function setupSocket(httpServer, { clientOrigin }) {
           conversationId,
           senderId: socket.user.id,
           kind,
-          text: kind === 'text' ? trimmed : '',
+          text: kind === 'text' ? text : '',
           file: kind === 'file' ? file : null,
           replyTo,
           forwardedFrom,
@@ -394,6 +413,7 @@ function setupSocket(httpServer, { clientOrigin }) {
 
         const msg = await Message.findById(messageId);
         if (!msg) return ack?.({ ok: false, error: 'Message not found' });
+        if (msg.conversationId.toString() !== conversationId) return ack?.({ ok: false, error: 'Invalid message' });
         if (msg.deletedAt) return ack?.({ ok: false, error: 'Message deleted' });
 
         // Parse poll JSON from message text
@@ -403,12 +423,25 @@ function setupSocket(httpServer, { clientOrigin }) {
         let pollData;
         try { pollData = JSON.parse(pMatch[1]); } catch { return ack?.({ ok: false, error: 'Invalid poll data' }); }
 
-        if (optionIndex >= pollData.options.length) return ack?.({ ok: false, error: 'Invalid option' });
+        if (!Array.isArray(pollData.options) || optionIndex >= pollData.options.length) {
+          return ack?.({ ok: false, error: 'Invalid option' });
+        }
 
-        // Toggle vote: remove from all options first, then add to chosen
+        if (msg.forwardedFrom && !pollData._forwardReset) {
+          pollData = {
+            ...pollData,
+            _forwardReset: true,
+            options: pollData.options.map((opt) => ({ ...opt, votes: [] })),
+          };
+        }
+
+        // Keep one active vote per user, while allowing them to change answers.
+        const voterId = String(socket.user.id);
         pollData.options = pollData.options.map((opt, i) => {
-          const votes = (opt.votes || []).filter(uid => uid !== socket.user.id);
-          if (i === optionIndex) votes.push(socket.user.id);
+          const votes = [...new Set((Array.isArray(opt.votes) ? opt.votes : [])
+            .map(String)
+            .filter(uid => uid && uid !== voterId))];
+          if (i === optionIndex && !votes.includes(voterId)) votes.push(voterId);
           return { ...opt, votes };
         });
 
