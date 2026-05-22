@@ -8,6 +8,7 @@ const { setIo } = require('./io');
 // in-memory presence (per Node process)
 const onlineCounts = new Map(); // userId -> number of active sockets
 const typingTimers = new Map(); // key: `${convId}:${userId}` -> timeout
+const groupCallRooms = new Map(); // conversationId -> Map(userId -> { id, username })
 
 async function peerIdsForUser(userId) {
   const convs = await Conversation.find({ members: userId }).select('members').lean();
@@ -96,6 +97,58 @@ async function createCallLogMessage(io, { conversationId, actorId, actorUsername
   const update = { id: conversationId, lastMessageAt: msg.createdAt };
   io.to([`conv:${conversationId}`, ...members.map((memberId) => `user:${memberId}`)]).emit('conversation:update', update);
   return payload;
+}
+
+async function createGroupCallLogMessage(io, { conversationId, actorId, actorUsername, callType, durationSeconds }) {
+  if (!conversationId) return null;
+  const conv = await Conversation.findById(conversationId).lean();
+  if (!conv || conv.type !== 'group') return null;
+  const members = (conv.members || []).map(String);
+  if (!members.includes(actorId)) return null;
+
+  const label = callType === 'audio' ? 'Group voice call' : 'Group video call';
+  const text = `${label} ended - ${formatCallDuration(durationSeconds)}`;
+  const msg = await Message.create({
+    conversationId,
+    senderId: actorId,
+    kind: 'text',
+    text,
+    deliveredTo: [actorId],
+    seenBy: [actorId],
+  });
+  await Conversation.updateOne({ _id: conversationId }, { $set: { lastMessageAt: msg.createdAt } });
+
+  const payload = {
+    id: msg._id.toString(),
+    conversationId: msg.conversationId.toString(),
+    senderId: msg.senderId.toString(),
+    senderUsername: actorUsername,
+    kind: msg.kind,
+    text: msg.text,
+    file: msg.file || null,
+    replyTo: null,
+    forwardedFrom: null,
+    deletedAt: null,
+    editedAt: null,
+    reactions: [],
+    deliveredTo: (msg.deliveredTo || []).map(String),
+    seenBy: (msg.seenBy || []).map(String),
+    createdAt: msg.createdAt,
+  };
+
+  io.to([`conv:${conversationId}`, ...members.map((memberId) => `user:${memberId}`)]).emit('message:new', payload);
+  const update = { id: conversationId, lastMessageAt: msg.createdAt };
+  io.to([`conv:${conversationId}`, ...members.map((memberId) => `user:${memberId}`)]).emit('conversation:update', update);
+  return payload;
+}
+
+async function requireConversationMember(conversationId, userId) {
+  if (!conversationId) return null;
+  const conv = await Conversation.findById(conversationId).lean();
+  if (!conv) return null;
+  const members = (conv.members || []).map(String);
+  if (!members.includes(userId)) return null;
+  return { conv, members };
 }
 
 function setupSocket(httpServer, { clientOrigin }) {
@@ -551,7 +604,105 @@ function setupSocket(httpServer, { clientOrigin }) {
       }
     });
 
+    socket.on('call:group-join', async ({ conversationId, callType, start }, ack) => {
+      try {
+        const checked = await requireConversationMember(conversationId, socket.user.id);
+        if (!checked) return ack?.({ ok: false, error: 'Not a member' });
+        const { conv, members } = checked;
+        if (conv.type !== 'group') return ack?.({ ok: false, error: 'Not a group' });
+
+        const roomName = `call:${conversationId}`;
+        const existingRoom = groupCallRooms.get(String(conversationId)) || new Map();
+        const existingUsers = Array.from(existingRoom.values()).filter((u) => u.id !== socket.user.id);
+
+        socket.join(roomName);
+        existingRoom.set(socket.user.id, { id: socket.user.id, username: socket.user.username });
+        groupCallRooms.set(String(conversationId), existingRoom);
+
+        socket.emit('call:group-users', { conversationId, users: existingUsers });
+        socket.to(roomName).emit('call:group-user-joined', {
+          conversationId,
+          user: { id: socket.user.id, username: socket.user.username },
+        });
+
+        if (start) {
+          members
+            .filter((memberId) => memberId !== socket.user.id)
+            .forEach((memberId) => {
+              io.to(`user:${memberId}`).emit('call:incoming', {
+                from: socket.user.id,
+                fromUsername: socket.user.username,
+                callType: callType || 'video',
+                conversationId,
+                isGroup: true,
+                groupName: conv.name || 'Group',
+              });
+            });
+        }
+
+        ack?.({ ok: true });
+      } catch {
+        ack?.({ ok: false, error: 'Server error' });
+      }
+    });
+
+    socket.on('call:group-signal', async ({ conversationId, to, description, candidate }) => {
+      try {
+        const checked = await requireConversationMember(conversationId, socket.user.id);
+        if (!checked || !to) return;
+        if (!checked.members.includes(String(to))) return;
+        io.to(`user:${to}`).emit('call:group-signal', {
+          conversationId,
+          from: socket.user.id,
+          fromUsername: socket.user.username,
+          description,
+          candidate,
+        });
+      } catch {
+        // ignore
+      }
+    });
+
+    socket.on('call:group-leave', async ({ conversationId, callType, durationSeconds }) => {
+      try {
+        const roomKey = String(conversationId || '');
+        const roomName = `call:${roomKey}`;
+        socket.leave(roomName);
+
+        const room = groupCallRooms.get(roomKey);
+        let roomEnded = false;
+        if (room) {
+          room.delete(socket.user.id);
+          socket.to(roomName).emit('call:group-user-left', { conversationId, userId: socket.user.id });
+          if (room.size === 0) {
+            groupCallRooms.delete(roomKey);
+            roomEnded = true;
+          }
+        }
+
+        if (roomEnded) {
+          await createGroupCallLogMessage(io, {
+            conversationId,
+            actorId: socket.user.id,
+            actorUsername: socket.user.username,
+            callType,
+            durationSeconds,
+          });
+        }
+      } catch {
+        // ignore
+      }
+    });
+
     socket.on('disconnect', () => {
+      for (const [conversationId, room] of groupCallRooms.entries()) {
+        if (room.has(socket.user.id)) {
+          room.delete(socket.user.id);
+          io.to(`call:${conversationId}`).emit('call:group-user-left', { conversationId, userId: socket.user.id });
+          if (room.size === 0) groupCallRooms.delete(conversationId);
+        }
+      }
+
       // clear typing states for this user (best-effort)
       for (const key of typingTimers.keys()) {
         if (key.endsWith(`:${socket.user.id}`)) {
