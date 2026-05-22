@@ -16,7 +16,10 @@ router.get('/', async (req, res) => {
     convs.forEach(c => c.members.map(String).forEach(m => contactIds.add(m)));
     contactIds.add(userId); // include own statuses
 
-    const statuses = await Status.find({ userId: { $in: Array.from(contactIds) } })
+    const statuses = await Status.find({
+      userId: { $in: Array.from(contactIds) },
+      expiresAt: { $gt: new Date() },
+    })
       .populate('userId', 'username')
       .populate('viewers', 'username')
       .sort({ createdAt: -1 })
@@ -27,10 +30,19 @@ router.get('/', async (req, res) => {
     statuses.forEach(s => {
       const uid = s.userId._id.toString();
       if (!grouped[uid]) grouped[uid] = { userId: uid, username: s.userId.username, statuses: [] };
-      const viewers = (s.viewers || []).map((viewer) => ({
-        id: (viewer._id || viewer).toString(),
-        username: viewer.username || 'Unknown user',
-      }));
+      const viewerMap = new Map();
+      (s.viewers || []).forEach((viewer) => {
+        if (!viewer) return;
+        const viewerId = String(viewer._id || viewer.id || viewer).trim();
+        if (!viewerId || viewerId === 'undefined' || viewerId === 'null') return;
+        if (!viewerMap.has(viewerId)) {
+          viewerMap.set(viewerId, {
+            id: viewerId,
+            username: viewer.username || 'Unknown user',
+          });
+        }
+      });
+      const viewers = Array.from(viewerMap.values());
       grouped[uid].statuses.push({
         id: s._id.toString(),
         type: s.type,
@@ -92,12 +104,20 @@ router.post('/', async (req, res) => {
 router.post('/:id/view', async (req, res) => {
   try {
     const userId = req.user.id;
-    const status = await Status.findById(req.params.id);
+    const status = await Status.findOneAndUpdate(
+      { _id: req.params.id, expiresAt: { $gt: new Date() } },
+      { $addToSet: { viewers: userId } },
+      { new: true }
+    );
     if (!status) return res.status(404).json({ error: 'Status not found' });
-    if (!status.viewers.map(String).includes(userId)) {
-      status.viewers.push(userId);
+
+    // Persist deduplicated viewers (fixes legacy duplicate entries)
+    const uniqueViewerIds = [...new Set((status.viewers || []).map((v) => String(v._id || v)))];
+    if (uniqueViewerIds.length !== (status.viewers || []).length) {
+      status.viewers = uniqueViewerIds;
       await status.save();
     }
+
     return res.json({ ok: true });
   } catch (e) {
     return res.status(500).json({ error: 'Server error' });
