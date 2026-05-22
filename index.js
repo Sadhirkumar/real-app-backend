@@ -38,7 +38,7 @@ async function main() {
 
   app.use(cors())
   app.use(express.json({ limit: '1mb' }));
-  app.use('/uploads', express.static(path.join(process.cwd(), 'uploads')));
+  app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
 
   app.get('/health', (req, res) => res.json({ ok: true }));
   app.use('/api/auth', authRoutes);
@@ -71,4 +71,3 @@ main().catch((err) => {
   console.error(err);
   process.exit(1);
 });
-

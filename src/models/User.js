@@ -6,6 +6,8 @@ const userSchema = new mongoose.Schema(
     passwordHash: { type: String, required: true, select: false },
     lastSeenAt: { type: Date },
     avatar: { type: String, default: null }, // URL to profile picture
+    statusLabel: { type: String, default: 'Available', trim: true, maxlength: 32 },
+    customStatus: { type: String, default: '', trim: true, maxlength: 80 },
   },
   { timestamps: true }
 );
@@ -13,4 +15,3 @@ const userSchema = new mongoose.Schema(
 
 
 module.exports = mongoose.model('User', userSchema);
-

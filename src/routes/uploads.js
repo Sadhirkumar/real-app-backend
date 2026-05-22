@@ -6,7 +6,7 @@ const { requireAuth } = require('../middleware/requireAuth');
 
 const router = express.Router();
 
-const uploadDir = path.join(process.cwd(), 'uploads');
+const uploadDir = path.join(__dirname, '..', '..', 'uploads');
 fs.mkdirSync(uploadDir, { recursive: true });
 
 const storage = multer.diskStorage({
@@ -37,4 +37,3 @@ router.post('/', requireAuth, upload.single('file'), async (req, res) => {
 });
 
 module.exports = router;
-
