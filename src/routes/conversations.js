@@ -1,6 +1,5 @@
 const express = require('express');
 const multer = require('multer');
-const path = require('path');
 const Conversation = require('../models/Conversation');
 const User = require('../models/User');
 const { requireAuth } = require('../middleware/requireAuth');
@@ -9,11 +8,12 @@ const { getIo } = require('../sockets/io');
 const router = express.Router();
 router.use(requireAuth);
 
-const avatarStorage = multer.diskStorage({
-  destination: path.join(process.cwd(), 'uploads'),
-  filename: (req, file, cb) => cb(null, `${Date.now()}_group_${file.originalname.replace(/\s/g, '_')}`),
-});
+const avatarStorage = multer.memoryStorage();
 const avatarUpload = multer({ storage: avatarStorage, limits: { fileSize: 5 * 1024 * 1024 } });
+
+function fileToDataUrl(file) {
+  return `data:${file.mimetype};base64,${file.buffer.toString('base64')}`;
+}
 
 function mapConversation(c) {
   const members = (c.members || []).map((m) => ({
@@ -197,7 +197,7 @@ router.put('/:id/avatar', avatarUpload.single('avatar'), async (req, res) => {
   if (!conv.members.map(String).includes(userId)) return res.status(403).json({ error: 'Not a member' });
   if (!req.file) return res.status(400).json({ error: 'No file uploaded' });
 
-  const avatarUrl = `/uploads/${req.file.filename}`;
+  const avatarUrl = fileToDataUrl(req.file);
   await Conversation.updateOne({ _id: conv._id }, { $set: { avatar: avatarUrl } });
 
   const io = getIo();

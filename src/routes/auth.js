@@ -1,18 +1,18 @@
 const express = require('express');
 const bcrypt = require('bcryptjs');
 const multer = require('multer');
-const path = require('path');
 const User = require('../models/User');
 const { signToken } = require('../utils/auth');
 const { requireAuth } = require('../middleware/requireAuth');
 
 const router = express.Router();
 
-const avatarStorage = multer.diskStorage({
-  destination: path.join(process.cwd(), 'uploads'),
-  filename: (req, file, cb) => cb(null, `${Date.now()}_avatar_${file.originalname.replace(/\s/g, '_')}`),
-});
+const avatarStorage = multer.memoryStorage();
 const avatarUpload = multer({ storage: avatarStorage, limits: { fileSize: 5 * 1024 * 1024 } });
+
+function fileToDataUrl(file) {
+  return `data:${file.mimetype};base64,${file.buffer.toString('base64')}`;
+}
 
 router.post('/register', async (req, res) => {
   const usernameRaw = req.body?.username;
@@ -68,7 +68,7 @@ router.get('/users', requireAuth, async (req, res) => {
 // Upload/change own avatar
 router.put('/avatar', requireAuth, avatarUpload.single('avatar'), async (req, res) => {
   if (!req.file) return res.status(400).json({ error: 'No file uploaded' });
-  const avatarUrl = `/uploads/${req.file.filename}`;
+  const avatarUrl = fileToDataUrl(req.file);
   await User.updateOne({ _id: req.user.id }, { $set: { avatar: avatarUrl } });
   return res.json({ avatar: avatarUrl });
 });
@@ -81,4 +81,3 @@ router.get('/me', requireAuth, async (req, res) => {
 });
 
 module.exports = router;
-
