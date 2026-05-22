@@ -110,6 +110,26 @@ router.post('/group', async (req, res) => {
   return res.status(201).json({ conversation: mapConversation(populated) });
 });
 
+router.put('/:id/name', async (req, res) => {
+  const userId = req.user.id;
+  const nameRaw = req.body?.name;
+  const name = typeof nameRaw === 'string' ? nameRaw.trim() : '';
+  if (name.length < 2) return res.status(400).json({ error: 'Group name too short' });
+  if (name.length > 64) return res.status(400).json({ error: 'Group name too long' });
+
+  const conv = await Conversation.findById(req.params.id);
+  if (!conv) return res.status(404).json({ error: 'Conversation not found' });
+  if (conv.type !== 'group') return res.status(400).json({ error: 'Only groups can be renamed' });
+
+  const adminIds = conv.adminIds?.length ? conv.adminIds.map(String) : [conv.members[0]?.toString()].filter(Boolean);
+  if (!adminIds.includes(userId)) return res.status(403).json({ error: 'Only group admins can rename the group' });
+
+  conv.name = name;
+  await conv.save();
+  const conversation = await emitConversationSnapshot(conv._id);
+  return res.json({ conversation });
+});
+
 router.post('/:id/members', async (req, res) => {
   const userId = req.user.id;
   const conv = await Conversation.findById(req.params.id);
